@@ -3,46 +3,65 @@
 # Pomegranate(石榴)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-![travis-ci](https://travis-ci.com/wellls/Pomegranate.svg?branch=develop)
+[![CI](https://github.com/WyattJia/Pomegranate/actions/workflows/rust.yml/badge.svg?branch=develop)](https://github.com/WyattJia/Pomegranate/actions/workflows/rust.yml)
 
-Pomegranate is a tiny and fast log-structured merge-tree written in Rust.
-
-**Pomegranate is still under development.**
-
-## Why Rust?
-
-Because Rust is a memory-safe, concurrency-friendly, high-performance programming language, and it also has rich and modern language features.
-Based on its feature, I think it is very suitable for the development of storage application.
+Pomegranate is a tiny and fast log-structured merge-tree written in Safe Rust (`#![forbid(unsafe_code)]`).
 
 ## Design
 
-#### Memory Buffer
+#### Memory Buffer & WAL
 
-The memory buffer consists of *R* runs. In the slsm, one run corresponds to one skiplsit.
-Only one *run* is activate at any time.
+The memory buffer consists of one active `MemTable` and a bounded queue of immutable `MemTable` runs. Only one `MemTable` is active for writes at any time. Every write batch is appended to a CRC32-framed write-ahead log (`WAL`) before becoming visible in memory, with automatic torn-tail recovery on restart.
 
 #### Skiplist
 
-Skiplists are probabilistic data structures that provide for fast search within an orderedsequence of values. ey are composed of decreasingly sparse sorted runs of values thatare set in parallel, so that a search consists of searching a run until a key is found that isgreater than the desired one, then repeating the same process on the next-densest run,until the correct key is found.
+Skiplists are probabilistic data structures that provide fast search within an ordered sequence of values. Pomegranate implements an arena-backed skiplist without raw pointers or per-node heap allocations, ordering MVCC entries by `(key ASC, sequence DESC)` to support point lookups, range scans, snapshots, and tombstone deletions.
 
-#### Memory Buffer Index
+#### Bloom Filter
 
-Bloom lters nd important use in the sLSM when pairedone-to-one with runs in memory and on disk.
+Double-hashed Bloom filters are paired with SSTable runs on disk (alongside min/max key bounds) to prune negative point lookups before reading data blocks.
 
-#### Disk Storage 
+#### Disk Storage & Compaction
 
-The disk-backed store is for more permanent storage and is only touched by merges fromthe memory buffer. ere areLdisk levels, each withDruns on each level. A run isan immutable sequence of sorted key-value pairs, and is captured within one memory-mapped le on disk.
+The disk-backed store organizes immutable `SSTable` runs across *L* leveled tiers (overlapping runs in `L0` and key-partitioned non-overlapping runs in `L1..Ln`). Each `SSTable` stores 4 KiB CRC32-checked data blocks, fence-pointer sparse indexes, and a Bloom filter, backed by positioned reads (`pread`) and a sharded Clock block cache. Background leveled compaction merges runs, tracks atomic version edits in `MANIFEST`, and reclaims obsolete versions and tombstones once no active snapshot needs them.
+
+## Usage
+
+```rust
+use pomegranate::{Lsm, Options, Result, WriteBatch};
+
+fn main() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Lsm::open(dir.path(), Options::default())?;
+
+    db.put("k1", "v1")?;
+    let snap = db.snapshot();
+
+    let mut batch = WriteBatch::new();
+    batch.put("k2", "v2").delete("k1");
+    db.write_batch(&batch)?;
+
+    assert_eq!(snap.get("k1")?.as_deref(), Some(&b"v1"[..]));
+    assert_eq!(db.get("k1")?, None);
+    assert_eq!(db.get("k2")?.as_deref(), Some(&b"v2"[..]));
+
+    drop(snap);
+    db.close()
+}
+```
 
 ## How to run
 
 *Note: before you run, you should install Rust and Cargo first.*
 
 ```bash
-git clone https://github.com/wellls/Pomegranate.git
+git clone https://github.com/WyattJia/Pomegranate.git
 
 cd /path/to/Pomegranate
 
 cargo build
+cargo test
+cargo run --release --example bench
 ```
 
 ## Reference

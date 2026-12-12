@@ -1,9 +1,14 @@
 [package]
-name = "Pomegranate"
+name = "pomegranate"
 version = "0.1.0"
-authors = ["wellls <wellschuan@gmail.com>"]
-edition = "2018"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+authors = ["Wyatt Jia<i@eventloop.live>"]
+edition = "2021"
+license = "MIT"
 
 [dependencies]
+bytes = "1"
+crc32fast = "1"
+parking_lot = "0.12"
+
+[dev-dependencies]
+tempfile = "3"

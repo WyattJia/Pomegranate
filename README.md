@@ -1,145 +1,53 @@
-![Pomegranate](./image/pomegranate.jpg)
+![](./image/pomegranate.jpg)
 
-# Pomegranate（石榴）
+# Pomegranate(石榴)
 
-Pomegranate 是用 Safe Rust 编写的嵌入式 LSM-Tree 键值存储。它按字节序排列键，支持原子批写、快照、范围扫描、崩溃恢复和分级压实。内存层的多表设计与跳表层高采样借鉴了 [The Skiplist-Based LSM Tree（sLSM）](https://arxiv.org/abs/1809.03261)。
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+![travis-ci](https://travis-ci.com/wellls/Pomegranate.svg?branch=develop)
 
-## 使用
+Pomegranate is a tiny and fast log-structured merge-tree written in Rust.
 
-使用稳定版 Rust。示例使用仓库的开发依赖 `tempfile` 创建临时目录。持久化数据时，将目录替换为应用专用路径。同一时间只能打开一个数据库实例，多线程可共享 `Arc<Lsm>`。
+**Pomegranate is still under development.**
 
-```rust
-use pomegranate::{Lsm, Options, Result, WriteBatch};
+## Why Rust?
 
-fn main() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let opts = Options { sync_writes: true, ..Options::default() };
-    let db = Lsm::open(dir.path(), opts)?;
-    db.put("fruit:a", "apple")?;
-    let before = db.snapshot();
+Because Rust is a memory-safe, concurrency-friendly, high-performance programming language, and it also has rich and modern language features.
+Based on its feature, I think it is very suitable for the development of storage application.
 
-    let mut batch = WriteBatch::new();
-    batch.put("fruit:b", "banana").delete("fruit:a");
-    db.write_batch(&batch)?;
-    assert_eq!(before.get("fruit:a")?.unwrap(), "apple");
-    assert_eq!(db.get("fruit:a")?, None);
+## Design
 
-    for entry in db.scan(&b"fruit:a"[..]..&b"fruit:z"[..])? {
-        let (key, value) = entry?;
-        assert_eq!((&key[..], &value[..]), (&b"fruit:b"[..], &b"banana"[..]));
-    }
-    drop(before);
-    db.flush()?;
-    db.close()
-}
+#### Memory Buffer
+
+The memory buffer consists of *R* runs. In the slsm, one run corresponds to one skiplsit.
+Only one *run* is activate at any time.
+
+#### Skiplist
+
+Skiplists are probabilistic data structures that provide for fast search within an orderedsequence of values. ey are composed of decreasingly sparse sorted runs of values thatare set in parallel, so that a search consists of searching a run until a key is found that isgreater than the desired one, then repeating the same process on the next-densest run,until the correct key is found.
+
+#### Memory Buffer Index
+
+Bloom lters nd important use in the sLSM when pairedone-to-one with runs in memory and on disk.
+
+#### Disk Storage 
+
+The disk-backed store is for more permanent storage and is only touched by merges fromthe memory buffer. ere areLdisk levels, each withDruns on each level. A run isan immutable sequence of sorted key-value pairs, and is captured within one memory-mapped le on disk.
+
+## How to run
+
+*Note: before you run, you should install Rust and Cargo first.*
+
+```bash
+git clone https://github.com/wellls/Pomegranate.git
+
+cd /path/to/Pomegranate
+
+cargo build
 ```
 
-`scan(..)` 遍历全部可见键。扫描和快照都固定创建时的视图。迭代器按需读块，调用方应处理每条记录的读取错误。长时间持有快照会延迟旧版本回收。
+## Reference
 
-## 存储与恢复
+* [Log-structured merge-tree](https://en.wikipedia.org/wiki/Log-structured_merge-tree)
+* [The Skiplist-Based LSM Tree](https://arxiv.org/pdf/1809.03261.pdf)
+* [Rust-lang](https://www.rust-lang.org/)
 
-- **写入**。每个批次写成一个带 CRC32 的预写日志（WAL）帧。整批写入索引式 Arena 跳表后，读者才能看到新的序列号。内存表默认达到 4 MiB 时冻结并切换 WAL。开启后台压实时，积压 4 张不可变表后，新写入会等待刷表腾出位置，或在后台出错时返回错误。
-- **读取**。同一个键按序列号降序排列。点查依次检查内存表、可重叠的 L0 和每个更深层的至多一个文件。SSTable 用键范围、双重哈希 Bloom 过滤器和块边界索引缩小读范围。默认块大小为 4 KiB，分片 Clock 缓存上限为 32 MiB。
-- **压实**。`flush()` 将内存表写成 SSTable。默认后台压实在 L0 达到 4 个文件时合并 L1 重叠区间，后续层容量按 10 倍增长。从 L1 起，超过容量的非末层优先压实该层最大的文件。`compact()` 主动刷表并全量归并到底层。只有最早活跃快照无需旧值且更深层没有重叠文件时，才清除墓碑。
-- **持久性**。默认 `sync_writes = false`，每批写入操作系统缓冲区，掉电可能丢失尚未同步的批次。设为 `true` 后，每批在返回前执行 `sync_data()`。`close()` 等待后台线程结束并同步活跃 WAL。
-- **恢复**。新表同步落盘后，先同步 MANIFEST 变更，再切换内存版本并删除旧文件。重启时重放有效日志，截去不完整的尾帧或校验失败的 WAL 最后一帧。中间帧校验失败会返回损坏错误。
-
-## 验证
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-cargo test --doc
-cargo run --release --example bench -- --quick
-cargo run --release --example bench
-```
-
-## 本地性能
-
-[端到端基准](./examples/bench.rs)在 Apple M4、macOS 27.3 arm64、Rust 1.97.1 上连续两次完整 Release 运行用时 12.079 秒和 **12.363 秒**。下表取第二次运行的数据。快速模式 `--quick` 缩小数据量，保留六个场景和一致性校验。
-
-主库使用 16 B 键、80 B 值、2 MiB 内存表、2 MiB 目标 SST、4 KiB 数据块和 128 MiB 块缓存。开启后台压实，L0 达到 3 个文件时触发合并，最深层为 L2。除同步提交和恢复前的 WAL 写入外，`sync_writes = false`。
-
-吞吐按阶段总用时计算，含负载生成和循环内校验。延迟按每次 API 调用采样，单位为微秒，批写按整批计时。批写的 ops/s 按键计，扫描按完整区间计。MB/s 按逻辑字节计算，删除和未命中只计键，扫描只计返回的键值。设备、文件系统缓存和后台调度都会影响结果。
-
-### 1. 持续写入与后台压实
-
-先批写 229,376 个键，再随机单写余下的 32,768 个键。总计 24 MiB 原始键值。全程吞吐包含末尾的 `flush()`，延迟列只采样写调用。
-
-| 操作 | 调用数 | ops/s | MB/s | 平均 μs | P50 | P95 | P99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 批写 512 条 | 448 | 624,829 | 59.98 | 803.60 | 146.21 | 4,522.62 | 13,127.62 |
-| 随机单写 | 32,768 | 128,012 | 12.29 | 7.77 | 2.75 | 5.00 | 10.00 |
-| 全程含刷表 | 33,216 | 315,515 | 30.29 | 18.51 | 2.75 | 5.67 | 134.88 |
-
-共刷表 17 次，其中 16 次在末尾调用 `flush()` 前完成。发生 10 次压实、8 次背压等待。最终 L0/L1/L2 文件数为 `[0, 10, 5]`，目录内文件共 29,910,267 B，空间放大 1.19 倍。累计写入 SST 97,890,463 B，为原始数据的 3.89 倍，未计 WAL 和 MANIFEST 写入。
-
-### 2. WAL 同步提交
-
-两组使用独立目录和相同输入，内存表设为 32 MiB，测试期间没有轮转。开启同步后，每次提交返回前执行一次 `File::sync_data()`。
-
-| 操作 | 调用数 | 提交/s | ops/s | MB/s | 平均 μs | P50 | P95 | P99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 批写 256 条，关闭同步 | 512 | 19,177 | 4,909,248 | 471.29 | 49.06 | 37.67 | 100.88 | 227.67 |
-| 批写 256 条，开启同步 | 512 | 234 | 59,844 | 5.74 | 4,265.01 | 4,037.04 | 5,369.25 | 8,647.08 |
-| 单写，关闭同步 | 512 | 549,479 | 549,479 | 52.75 | 1.79 | 1.46 | 1.75 | 3.88 |
-| 单写，开启同步 | 512 | 249 | 249 | 0.02 | 4,020.53 | 4,015.12 | 4,159.25 | 4,488.08 |
-
-### 3. 覆盖、删除与全量压实
-
-随机覆盖一半键，删除另外四分之一。写入期间用快照保留旧版本，读测试前释放快照。压实前，活跃 WAL 有 167,936 B，三级文件数为 `[1, 10, 12]`。压实前后都先全表校验并预热，再按相同顺序查询全部键和扫描相同区间。每段扫描覆盖 1,024 个原始键位，共扫描全表 4 遍。
-
-| 操作 | 调用数 | ops/s | MB/s | 平均 μs | P50 | P95 | P99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 覆盖写 | 131,072 | 218,017 | 20.93 | 4.56 | 2.00 | 3.62 | 6.21 |
-| 删除，吞吐含刷表 | 65,536 | 156,258 | 2.50 | 4.95 | 2.17 | 3.42 | 5.92 |
-| 压实前点查 | 262,144 | 1,085,521 | 82.50 | 0.89 | 0.88 | 1.29 | 1.58 |
-| 压实后点查 | 262,144 | 2,646,387 | 201.13 | 0.35 | 0.38 | 0.71 | 0.88 |
-| 压实前扫描 | 1,024 | 8,530 | 628.88 | 117.21 | 115.75 | 126.58 | 134.46 |
-| 压实后扫描 | 1,024 | 25,455 | 1,876.73 | 39.26 | 39.08 | 42.04 | 45.08 |
-
-`compact()` 单次耗时 137.80 ms，输出 196,608 个存活键，折合 1,426,752 键/s、136.97 MB/s。三级文件数变为 `[0, 0, 11]`。点查吞吐提高 **143.8%**，P99 降低 44.7%。扫描吞吐提高 **198.4%**，P99 降低 66.5%。前一次运行的点查和扫描吞吐分别提高 58.7% 和 187.0%，点查收益波动较大。
-
-文件总长从 46,855,205 B 减至 22,436,456 B，净减少 24,418,749 B。按文件系统分配块统计，实际少占 **24,436,736 B**。其中 65,536 条墓碑按 SST 记录和尾部 WAL 帧格式计算占 2,072,576 B，不含共享索引。净减少量还包含旧值回收、日志和元数据变化。
-
-### 4. 进程退出与 WAL 恢复
-
-在 L2 上重新写入覆盖相同键域的 L1 和 L0 文件，三级文件数为 `[1, 1, 11]`。子进程同步写入 8,192 条新记录后直接退出，跳过 `close()` 和析构，留下 925,708 B 未转成 SST 的 WAL。首次重开用时 **5.915 ms**。随后正常关闭并重开 99 次。以下只计 `Lsm::open`，含 MANIFEST 解析、索引和 Bloom 加载、WAL 回放。吞吐按回放键数和 WAL 字节数折算。
-
-| 操作 | 调用数 | ops/s | MB/s | 平均 μs | P50 | P95 | P99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 重开并回放 WAL | 100 | 1,218,887 | 137.74 | 6,720.89 | 6,677.83 | 8,817.42 | 9,736.33 |
-
-### 5. 冷热读与 Bloom 负向查询
-
-每次重开都检查块缓存命中和未命中计数为零。冷读随机访问不同的 L2 块，包含 `pread` 和 CRC32 校验。操作系统页缓存未清空。热读复用这批键，内存表点查读取回放的 WAL 键。
-
-| 操作 | 调用数 | ops/s | MB/s | 平均 μs | P50 | P95 | P99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 冷块缓存 | 3,072 | 220,432 | 21.16 | 4.36 | 3.83 | 7.42 | 10.54 |
-| 热块缓存 | 524,288 | 1,919,900 | 184.31 | 0.49 | 0.46 | 0.71 | 1.00 |
-| 内存表 | 524,288 | 4,719,452 | 453.07 | 0.19 | 0.17 | 0.25 | 0.38 |
-| 不存在键点查 | 524,288 | 4,246,465 | 67.94 | 0.21 | 0.21 | 0.25 | 0.88 |
-
-冷读触发 3,117 次数据块 `pread`，热块缓存和内存表均为 0 次。在多层文件重叠范围内查询不存在的奇数键，共访问数据块 12,186 次，其中 11,184 次命中缓存，1,002 次需要 `pread`。平均每 100 次负向查询访问 2.324 个块。
-
-### 6. 四线程混合读写
-
-4 个线程共享一个 `Arc<Lsm>`，按 70% 点查、20% 写入、5% 删除、5% 快照扫描随机选择操作。每次扫描覆盖 16 个键位。所有线程读取整个键域，写入按键分工，便于独立计算最终结果。各操作吞吐都使用并发阶段的总用时。
-
-| 操作 | 调用数 | ops/s | MB/s | 平均 μs | P50 | P95 | P99 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 四线程合计 | 2,000,000 | 510,308 | 68.83 | 7.79 | 1.50 | 30.21 | 72.08 |
-| 点查 | 1,400,411 | 357,320 | 28.03 | 1.45 | 1.25 | 2.42 | 5.21 |
-| 写入 | 399,853 | 102,024 | 9.79 | 25.54 | 6.00 | 65.08 | 126.50 |
-| 删除 | 99,676 | 25,433 | 0.41 | 26.38 | 5.71 | 64.62 | 125.88 |
-| 快照扫描 | 100,060 | 25,531 | 30.60 | 7.07 | 6.33 | 10.33 | 24.62 |
-| 线程 0 | 500,000 | 127,587 | 17.14 | 7.80 | 1.50 | 30.29 | 72.17 |
-| 线程 1 | 500,000 | 127,965 | 17.30 | 7.78 | 1.50 | 30.25 | 72.08 |
-| 线程 2 | 500,000 | 127,578 | 17.21 | 7.80 | 1.50 | 30.33 | 72.25 |
-| 线程 3 | 500,000 | 128,253 | 17.33 | 7.76 | 1.50 | 30.04 | 71.83 |
-
-并发期间完成 28 次刷表和 10 次压实。关闭重开后，序列号为 991,049，全部 270,336 个键位的顺序、可见值和删除状态均与参考模型一致。
-
-[MIT License](./LICENSE)
